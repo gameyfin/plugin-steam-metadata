@@ -15,6 +15,7 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import me.xdrop.fuzzywuzzy.FuzzySearch
@@ -31,6 +32,7 @@ import org.gameyfin.plugins.metadata.steam.mapper.Mapper
 import org.gameyfin.plugins.metadata.steam.util.SteamDateSerializer
 import org.gameyfin.plugins.metadata.steam.util.toMarkdown
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 import org.pf4j.Extension
 import org.slf4j.LoggerFactory
 import java.net.URI
@@ -112,6 +114,8 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
         ): List<GameMetadata> {
             val searchResult: List<SteamGame> = try {
                 steamApiCall { searchStore(gameTitle, platformFilter) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.error("Failed to search Steam store: ${e.message}")
                 emptyList()
@@ -133,6 +137,8 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
             return bestMatches.mapNotNull { steamGame ->
                 try {
                     steamApiCall { getGameDetails(steamGame.id, platformFilter) }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     log.warn("Failed to fetch details for app ${steamGame.id}: ${e.message}")
                     null
@@ -154,6 +160,8 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
             val intId = id.toIntOrNull() ?: return null
             return try {
                 steamApiCall { getGameDetails(intId) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.warn("Failed to fetch details for app $intId: ${e.message}")
                 null
@@ -225,6 +233,8 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
             // If the game does not support any of the requested platforms, skip it
             if (gamePlatforms.isEmpty()) return null
 
+            val storePage = getStorePageMetadata(id)
+
             // This is as much as I can get from the Steam Store API
             val metadata = GameMetadata(
                 originalId = id.toString(),
@@ -232,7 +242,8 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
                 platforms = gamePlatforms,
                 description = toMarkdown(game.shortDescription), // Using short description since the detailed description often contains just some ads for the Battle Pass etc.
                 coverUrls = game.headerImage?.let { URI(it) }?.let { listOf(it) }?.toSet(),
-                release = parseOriginalReleaseDateFromStorePage(id) ?: game.releaseDate?.date,
+                release = storePage.release ?: game.releaseDate?.date,
+                series = storePage.series,
                 developedBy = game.developers?.toSet(),
                 publishedBy = game.publishers?.toSet(),
                 genres = game.genres?.let { genre -> genre.map { Mapper.genre(it) }.toSet() },
@@ -248,27 +259,28 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
          * The API only provides the release date on Steam, not the original release date.
          * However, it is possible to get the original release date from the Steam store page.
          */
-        private suspend fun parseOriginalReleaseDateFromStorePage(appId: Int): Instant? {
-            val response = client().get("https://store.steampowered.com/app/$appId") {
-                // Set language to English to avoid issues with different languages
-                cookie("Steam_Language", "english")
-                // Skip Steam age check
-                cookie("birthtime", "-2208989360")
-                cookie("lastagecheckage", "1-January-1900")
+        private suspend fun getStorePageMetadata(appId: Int): SteamStorePageMetadata {
+            return try {
+                val response = client().get("https://store.steampowered.com/app/$appId") {
+                    // Set language to English to avoid issues with different languages
+                    cookie("Steam_Language", "english")
+                    // Skip Steam age check
+                    cookie("birthtime", "-2208989360")
+                    cookie("lastagecheckage", "1-January-1900")
+                }
+
+                if (response.status != HttpStatusCode.OK) {
+                    log.warn("Steam web page returned HTTP ${response.status} for app $appId")
+                    SteamStorePageMetadata()
+                } else {
+                    parseSteamStorePage(response.bodyAsText(Charsets.UTF_8))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("Failed to fetch Steam store page for app $appId: ${e.message}")
+                SteamStorePageMetadata()
             }
-
-            if (response.status == HttpStatusCode.Forbidden) {
-                log.warn("Steam web page responded 403 Forbidden for app $appId; can't parse original release date")
-                return null
-            }
-
-            if (response.status != HttpStatusCode.OK) return null
-
-            val html: String = response.bodyAsText(Charsets.UTF_8)
-            val document = Jsoup.parse(html)
-            val releaseDateText = document.selectFirst("div.release_date div.date") ?: return null
-
-            return dateSerializer.deserialize(releaseDateText.text())
         }
 
         /**
@@ -293,3 +305,25 @@ class SteamPlugin(context: PluginContext) : GameyfinPlugin(context) {
     }
 }
 
+internal data class SteamStorePageMetadata(val release: Instant? = null, val series: Set<String>? = null)
+
+internal fun parseSteamStorePage(html: String): SteamStorePageMetadata {
+    val document = Jsoup.parse(html)
+    val release = document.selectFirst("div.release_date div.date")?.text()
+        ?.let(SteamPlugin.dateSerializer::deserialize)
+    val franchises = linkedSetOf<String>()
+    val labels = document.select(".details_block b, .details_block strong")
+        .filter { it.text().trim().removeSuffix(":").trim().equals("Franchise", ignoreCase = true) }
+    for (label in labels) {
+        var sibling = label.nextSibling()
+        while (sibling != null) {
+            if (sibling is Element) {
+                if (sibling.tagName() in setOf("br", "b", "strong") || sibling.isBlock) break
+                val links = if (sibling.tagName() == "a") listOf(sibling) else sibling.select("a")
+                links.map { it.text().trim() }.filter { it.isNotEmpty() }.forEach(franchises::add)
+            }
+            sibling = sibling.nextSibling()
+        }
+    }
+    return SteamStorePageMetadata(release, franchises.takeIf { it.isNotEmpty() })
+}
